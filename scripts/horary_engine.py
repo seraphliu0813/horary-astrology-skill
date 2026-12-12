@@ -254,9 +254,21 @@ def jd_to_utc_str(jd_ut: float) -> str:
 # City Geocoding & Timezone Resolution
 # ---------------------------------------------------------------------------
 
+PROVINCE_ONLY_KEYS = {
+    "新疆", "新疆维吾尔自治区", "xinjiang",
+    "西藏", "西藏自治区", "tibet", "xizang",
+    "内蒙古", "内蒙古自治区", "inner mongolia", "neimenggu",
+    "青海", "青海省", "qinghai",
+    "甘肃", "甘肃省", "gansu",
+    "四川", "四川省", "sichuan",
+    "云南", "云南省", "yunnan",
+    "黑龙江", "黑龙江省", "heilongjiang",
+}
+
+
 def _normalize_city_key(text: str) -> str:
     t = text.strip().lower()
-    for suffix in ("特别行政区", "市", "省"):
+    for suffix in ("维吾尔自治区", "壮族自治区", "回族自治区", "自治区", "特别行政区", "地区", "市", "省"):
         if t.endswith(suffix) and len(t) > len(suffix):
             t = t[: -len(suffix)]
     return t
@@ -279,13 +291,18 @@ def resolve_location(
             "lon": float(lon),
             "tz": resolved_tz,
             "source": "explicit_coords",
-            "notes": None,
+            "notes": "已采用显式传入的实际经纬度计算当地星空",
         }
 
     if not city:
         raise ValueError("必须提供 --city，或同时提供 --lat 和 --lon。")
 
     q_raw = city.strip()
+    if q_raw.lower() in PROVINCE_ONLY_KEYS:
+        raise ValueError(
+            f"'{city}' 是省级/自治区范围，东西经度跨度极大（自然太阳时差可达 1~2 小时以上），"
+            "会显著改变昼夜盘与整宫制上升星座！请指定具体城市/地区（例如：乌鲁木齐、喀什、伊宁、拉萨、日喀则、阿里等）。"
+        )
     q_norm = _normalize_city_key(q_raw)
 
     if seed_path.exists():
@@ -326,7 +343,7 @@ def resolve_location(
                     if country_code == "CN":
                         resolved_tz = "Asia/Shanghai"
                         if top.get("timezone") and top["timezone"] != "Asia/Shanghai":
-                            notes = "按中国标准时间(北京时间 UTC+8)解析"
+                            notes = "已采用当地实际经纬度计算地方恒星时与昼夜盘；钟表默认按北京时间(UTC+8)，若口述新疆时间(UTC+6)请指定 --tz Asia/Urumqi"
                     else:
                         resolved_tz = top.get("timezone") or tzfpy.get_tz(r_lon, r_lat)
                 if not resolved_tz:
@@ -366,7 +383,7 @@ def resolve_location(
                 if country_code == "CN":
                     resolved_tz = "Asia/Shanghai"
                     if raw_tz and raw_tz != "Asia/Shanghai":
-                        notes = "按中国标准时间(北京时间 UTC+8)解析"
+                        notes = "已采用当地实际经纬度计算地方恒星时与昼夜盘；钟表默认按北京时间(UTC+8)，若口述新疆时间(UTC+6)请指定 --tz Asia/Urumqi"
                 else:
                     resolved_tz = raw_tz
             if not resolved_tz:
@@ -1272,6 +1289,16 @@ def build_horary_chart(
     abs_h = abs(offset_hours)
     tz_offset_str = f"UTC{sign_ch}{int(abs_h):02d}:{int(round((abs_h % 1)*60)):02d}"
 
+    # Local Mean Solar Time (based on actual city longitude) vs standard clock meridian
+    std_meridian = offset_hours * 15.0
+    solar_diff_minutes = round((loc["lon"] - std_meridian) * 4.0, 1)
+    lmst_dt = utc_dt + datetime.timedelta(hours=loc["lon"] / 15.0)
+    lmst_str = lmst_dt.strftime("%Y-%m-%d %H:%M:%S")
+    diff_sign = "+" if solar_diff_minutes >= 0 else "-"
+    abs_min = int(round(abs(solar_diff_minutes)))
+    diff_h, diff_m = divmod(abs_min, 60)
+    solar_diff_label = f"{diff_sign}{diff_h}小时{diff_m:02d}分" if diff_h > 0 else f"{diff_sign}{diff_m}分钟"
+
     return {
         "meta": {
             "question": question,
@@ -1279,6 +1306,9 @@ def build_horary_chart(
             "tz_name": loc["tz"],
             "tz_offset": tz_offset_str,
             "utc_datetime": utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "local_mean_solar_time": lmst_str,
+            "solar_diff_minutes_from_clock_tz": solar_diff_minutes,
+            "solar_diff_label": solar_diff_label,
             "jd_ut": round(jd_ut, 6),
             "location": loc,
             "house_system": "Whole Sign (整宫制)",
@@ -1518,8 +1548,13 @@ def render_whole_sign_svg(chart: dict[str, Any], output_path: str) -> str:
     parts.append(
         f'<text x="50" y="874" class="meta">起盘时间：{html.escape(m["local_datetime"])} ({html.escape(m["tz_name"])} {html.escape(m["tz_offset"])})  |  UTC：{html.escape(m["utc_datetime"])}</text>'
     )
+    solar_svg_tip = (
+        f'  |  当地平太阳时：{m["local_mean_solar_time"][11:16]}({m["solar_diff_label"]})'
+        if abs(m.get("solar_diff_minutes_from_clock_tz", 0.0)) >= 30.0
+        else ""
+    )
     parts.append(
-        f'<text x="50" y="898" class="meta">起盘地点：{city_esc} (纬度 {m["location"]["lat"]:.4f}°, 经度 {m["location"]["lon"]:.4f}°)  |  '
+        f'<text x="50" y="898" class="meta">起盘地点：{city_esc} (纬度 {m["location"]["lat"]:.4f}°, 经度 {m["location"]["lon"]:.4f}°){html.escape(solar_svg_tip)}  |  '
         f'盘型：{html.escape(m["sect_zh"])}  |  行星时：{html.escape(m["planetary_hour"]["hour_ruler_zh"])}时</text>'
     )
     parts.append(
@@ -1549,6 +1584,7 @@ def render_markdown_summary(chart: dict[str, Any]) -> str:
     if m["question"]:
         lines.append(f"- **所问事项**：{m['question']}")
     lines.append(f"- **心念时间**：`{m['local_datetime']}` ({m['tz_name']} `{m['tz_offset']}`) / `{m['utc_datetime']}`")
+    lines.append(f"- **当地太阳时**：`{m['local_mean_solar_time']}`（按该地真实经度计算，较当前钟表标准经线自然时差 `{m['solar_diff_label']}`）")
     loc = m["location"]
     note_str = f"（{loc['notes']}）" if loc.get("notes") else ""
     lines.append(f"- **地点经纬**：{loc['city']} (`{loc['lat']:.4f}°N, {loc['lon']:.4f}°E`) {note_str} [来源: {loc['source']}]")
